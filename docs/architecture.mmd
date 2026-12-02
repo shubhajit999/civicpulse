@@ -1,0 +1,107 @@
+flowchart TB
+    %% CivicPulse System Architecture (verified against source code)
+
+    subgraph PRESENTATION["1. Presentation Layer — React 19 + Vite + Tailwind CSS + React Router"]
+        direction TB
+        subgraph PUBLIC_UI["Public & Auth Interfaces"]
+            PUB_PAGES["Public Portal (/ and /map)\nLandingPage, PublicMapPage, PublicStatsSection\nLeaflet + OpenStreetMap Tiles"]
+            AUTH_PAGES["Auth Views (/login, /register, /accept-invite, /select-workspace)\nLoginPage, RegisterPage, AcceptInvitePage, SelectWorkspacePage"]
+        end
+
+        subgraph PROTECTED_UI["Protected Role Workspaces — ProtectedRoute + DashboardLayout + hasPermission()"]
+            CIT_UI["Citizen Portal (/citizen/*)\nCitizenDashboardPage, ReportIssuePage (LocationPickerMap)\nCitizenIssueDetailPage (SecureImage, Feedback, Reopen)"]
+            STAFF_UI["Staff & Org Admin Portal (/admin/*)\nStaffIssueQueue, StaffIssueDetailPage, ReopenRequestsPage\nOrgDepartmentsPage, OrgCategoriesPage, OrgInvitesPage"]
+            PLAT_UI["Platform Super Admin Portal (/platform/*)\nPlatformOverviewPage, PlatformOrganizationsPage\nPlatformCategoriesPage, PlatformInvitesPage"]
+        end
+
+        CLIENT_CORE["AuthContext (sessionStorage JWT + activeMembership)\nAxios apiClient (Bearer Header, FormData Multipart, Blob Media, Error Normalization)"]
+
+        PUB_PAGES --> CLIENT_CORE
+        AUTH_PAGES --> CLIENT_CORE
+        CIT_UI --> CLIENT_CORE
+        STAFF_UI --> CLIENT_CORE
+        PLAT_UI --> CLIENT_CORE
+    end
+
+    subgraph API_LAYER["2. API Layer — FastAPI (/api/v1) + Pydantic v2 Validation + CORSMiddleware"]
+        direction TB
+        PUB_ROUTER["Public & Health Endpoints (Unauthenticated)\nGET /health\npublic.py: /public/organizations, /categories, /issues, /stats"]
+        AUTH_ROUTER["Auth Endpoints\nauth.py: POST /auth/register, /login, /accept-invite\nGET /auth/me (Authenticated)"]
+        CIT_ROUTER["Citizen Endpoints (Authenticated)\ncitizen_issues.py: /citizen/issues/*\nSubmit (Multipart), List, Detail, Photo/Proof Stream, Feedback, Reopen"]
+        ADMIN_ROUTER["Admin & Org Management Endpoints (Authenticated)\nadmin_issues.py: /admin/issues/*, /admin/reopen-requests/*\nadmin_org.py, admin_categories.py, admin_invites.py"]
+        PLAT_ROUTER["Platform Admin Endpoints (Authenticated)\nplatform_admin.py: /platform/organizations, /platform/categories"]
+    end
+
+    subgraph AUTH_RBAC["3. Authentication & Authorization Layer — security.py + dependencies.py + rbac_service.py"]
+        direction TB
+        JWT_AUTH["JWT Authentication (python-jose HS256/HS384/HS512)\ndecode_access_token (sub UUID, type=access, exp)"]
+        HASH_CRYPTO["Credential & Invite Crypto\nArgon2id Password Hashing (pwdlib)\nSHA-256 Invite Token Digest + hmac.compare_digest"]
+        RBAC_GUARD["RBAC & Multi-Tenant Scope Enforcement\nget_current_principal -> load_auth_principal\nrequire_platform_permission | require_org_permission | authorize_issue_scope\n(platform, organization, department isolation)"]
+    end
+
+    subgraph SERVICES["4. Service Layer — Business Logic, Audit & Privacy Rules"]
+        direction TB
+        SVC_PUB["Public Issue & Statistics Service\npublic_service.py + anonymizer.py\nCoord Rounding (PUBLIC_COORD_PRECISION=3)\nSmall-Group Suppression (DEFAULT_MIN_PUBLIC_GROUP_SIZE=3)"]
+        SVC_AUTH["Auth & Invitation Service\nauth_service.py + invite_service.py\nCitizen Signup, Login, Single-Use Invites (1-168h, FOR UPDATE)"]
+        SVC_CIT["Citizen Issue Service\nissue_service.py\nOwner-Scoped Tracking (reporter_id check), Feedback, Reopen Queue"]
+        SVC_STAFF["Staff Issue & Reopen Moderation Service\nadmin_issue_service.py\nSQL-Scoped Queues, Triage, Dept Assignment, Transition Graph,\nResolve with Proof, Duplicate Audit, Reopen Review"]
+        SVC_ORG_PLAT["Organization & Category Management Services\norganization_service.py + category_service.py\nTenant Orgs, Depts, Org/Global Categories (Reserved Other Guard)"]
+        SVC_STORAGE["Storage Validation & Streaming Service\nstorage_service.py\nExtension + Size (<=5 MB) + Magic-Byte Check (JPEG/PNG/WEBP)\nUUID Key Storage, Traversal Guard, Private FileResponse Headers"]
+    end
+
+    subgraph DATA_LAYER["5. Data Layer — PostgreSQL + SQLAlchemy 2 ORM + Alembic (3f385bcc1a96)"]
+        direction TB
+        DB_IDENTITY["Identity & RBAC Tables\nusers, roles, permissions, role_permissions, user_memberships"]
+        DB_TENANT["Multi-Tenant & Onboarding Tables\norganizations, departments, categories, admin_invitations (token_hash)"]
+        DB_ISSUES["Issue & Audit Tables\nissues, issue_status_history, issue_duplicate_history,\nissue_resolution_feedback, issue_reopen_requests"]
+        CLI_SEED["CLI Setup & Migrations\nalembic upgrade head | seed_rbac.py | create_super_admin.py"]
+    end
+
+    subgraph FILE_STORAGE["6. Local File Storage — backend/uploads/ (Never Served Statically)"]
+        direction TB
+        STORE_ISSUES["Issue Photo Storage\nissues/{organization_id}/{uuid}.{ext}"]
+        STORE_PROOFS["Resolution Proof Storage\nresolutions/{organization_id}/{uuid}.{ext}"]
+    end
+
+    %% Presentation -> API Flows (Public vs Authenticated)
+    CLIENT_CORE -- "Public HTTP/JSON (No Token)" --> PUB_ROUTER
+    CLIENT_CORE -- "Credentials / Invite Token" --> AUTH_ROUTER
+    CLIENT_CORE -- "Bearer JWT + JSON / FormData / Blob Request" --> CIT_ROUTER
+    CLIENT_CORE -- "Bearer JWT + JSON / FormData / Blob Request" --> ADMIN_ROUTER
+    CLIENT_CORE -- "Bearer JWT + JSON" --> PLAT_ROUTER
+
+    %% API -> Auth & RBAC Boundaries
+    PUB_ROUTER -- "No Auth Required (Zero PII)" --> SVC_PUB
+    AUTH_ROUTER -- "Verify Argon2id / Issue JWT / Hash Invite" --> HASH_CRYPTO
+    AUTH_ROUTER -- "JWT for /auth/me" --> JWT_AUTH
+    AUTH_ROUTER --> SVC_AUTH
+
+    CIT_ROUTER -- "Validate Bearer JWT" --> JWT_AUTH
+    ADMIN_ROUTER -- "Validate Bearer JWT" --> JWT_AUTH
+    PLAT_ROUTER -- "Validate Bearer JWT" --> JWT_AUTH
+
+    JWT_AUTH --> RBAC_GUARD
+    RBAC_GUARD -- "platform permissions (issue:create/view_own/feedback/reopen)" --> SVC_CIT
+    RBAC_GUARD -- "org / dept permissions (issue:*, dept:*, category:manage_org, invite:*)" --> SVC_STAFF
+    RBAC_GUARD -- "org / dept permissions" --> SVC_ORG_PLAT
+    RBAC_GUARD -- "invite:create_org_admin / invite:create_org_staff" --> SVC_AUTH
+    RBAC_GUARD -- "platform permissions (org:*, category:manage_global)" --> SVC_ORG_PLAT
+
+    %% Service -> Storage & Private Media Retrieval
+    SVC_CIT -- "Save Citizen Photo / Stream Private Media" --> SVC_STORAGE
+    SVC_STAFF -- "Save Resolution Proof / Stream Private Media" --> SVC_STORAGE
+    SVC_STORAGE -- "Write/Read Validated Images" --> STORE_ISSUES
+    SVC_STORAGE -- "Write/Read Validated Proofs" --> STORE_PROOFS
+    SVC_STORAGE -. "Authenticated FileResponse (Cache-Control: private, no-store)" .-> CIT_ROUTER
+    SVC_STORAGE -. "Authenticated FileResponse (X-Content-Type-Options: nosniff)" .-> ADMIN_ROUTER
+
+    %% Services -> PostgreSQL ORM
+    SVC_PUB -- "Read Anonymized Aggregates" --> DB_ISSUES
+    SVC_PUB -- "Read Active Orgs & Categories" --> DB_TENANT
+    SVC_AUTH -- "Read/Write Users, Memberships, Hashed Invites" --> DB_IDENTITY
+    SVC_AUTH -- "Read/Write Admin Invitations" --> DB_TENANT
+    SVC_CIT -- "Read/Write Own Issues, Feedback, Reopens" --> DB_ISSUES
+    SVC_STAFF -- "SQL-Scoped Issue, Audit & Reopen Transactions" --> DB_ISSUES
+    SVC_ORG_PLAT -- "Read/Write Orgs, Depts, Categories" --> DB_TENANT
+    RBAC_GUARD -- "Load Active User & Scoped Memberships" --> DB_IDENTITY
+    CLI_SEED -. "Migrates & Seeds Schema" .-> DATA_LAYER
